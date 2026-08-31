@@ -1,0 +1,164 @@
+---
+title: "FT-NIR 光譜 × PLS 化學計量學教學：R 語言實作演練"
+subtitle: "咖啡豆乾燥水分監測（52% → 8.5% w.b.）與模型診斷"
+author: "食品分析化學計量學 × 智慧感測進階模組"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+    highlight: tango
+---
+
+# 課程簡介與學習目標
+
+本 R Markdown 教材對應「FT-NIR 咖啡水分 PLS 迴歸教學網」第 7 章（R 語言實作演練教學），帶領你完成從**讀取漫反射光譜 → 光譜前處理（SNV + Savitzky-Golay）→ PLS 建模與留一交叉驗證（LOOCV）→ 模型診斷（RMSECV、R²、VIP、RPD）**的完整化學計量學工作流。
+
+**學習目標**
+
+1. 讀取 FT-NIR 光譜矩陣與水分實測值（20 樣品 × 2001 波數點，12000–4000 cm⁻¹）
+2. 使用 `prospectr` 執行 SNV 與 Savitzky-Golay 一階微分前處理
+3. 使用 `mdatools` 與經典 `pls` 套件建立 PLSR 模型並進行 LOOCV
+4. 解讀 RMSEC / RMSECV / R² / VIP / RPD 等模型指標
+5. 完成課後練習，並至教學網進行「互動測驗與學習成效評估」
+
+**資料來源**：Ordoñez-Lozano et al. (2025) *Data in Brief* 59:111436 (<https://doi.org/10.1016/j.dib.2025.111436>)；Mendeley Data：<https://data.mendeley.com/datasets/7c6gx7rr6d/1>
+
+# 環境準備
+
+```{r setup, message=FALSE, warning=FALSE}
+# 若尚未安裝相關套件，請先執行：
+# install.packages(c("mdatools", "prospectr", "readxl", "ggplot2", "pls"))
+
+knitr::opts_chunk$set(echo = TRUE, fig.width = 8, fig.height = 4.5)
+library(mdatools)   # 現代化學計量學套件（PLS、診斷圖、VIP）
+library(prospectr)  # 光譜前處理（SNV、Savitzky-Golay）
+library(readxl)     # 讀取 Excel 光譜檔
+library(ggplot2)    # 進階繪圖
+```
+
+# 讀取咖啡光譜與水分數據
+
+請至 Mendeley Data 下載 `FTNIR_Data.xlsx`（光譜矩陣，第一欄為波數）與 `Moisture_values.xlsx`（欄位 `Moisture (%w.b.)`），並與本檔案置於相同工作目錄。若找不到檔案，本教材會自動產生**教學用模擬光譜**（含 5150/6900 cm⁻¹ 水分特徵峰與散射基線），確保流程可完整演練。
+
+```{r load-data}
+wavenumbers <- NULL; X_raw <- NULL; y_moisture <- NULL
+
+if (file.exists("FTNIR_Data.xlsx") && file.exists("Moisture_values.xlsx")) {
+  spectra_df  <- read_excel("FTNIR_Data.xlsx")
+  moisture_df <- read_excel("Moisture_values.xlsx")
+  wavenumbers <- as.numeric(spectra_df[[1]])
+  X_raw       <- t(as.matrix(spectra_df[, -1]))   # (波數點 × 樣品數)
+  y_moisture  <- as.numeric(moisture_df$`Moisture (%w.b.)`)
+  message("已載入原始 Excel 光譜資料。")
+} else {
+  # ---- 教學示範：模擬具水分特徵峰的 FT-NIR 光譜 ----
+  set.seed(42)
+  n_samples <- 20; n_points <- 2001
+  wavenumbers <- seq(12000, 4000, length.out = n_points)
+  y_moisture  <- seq(52.49, 8.50, length.out = n_samples)
+  gauss <- function(x, mu, s) exp(-0.5 * ((x - mu) / s)^2)
+  X_raw <- matrix(NA, nrow = n_samples, ncol = n_points)
+  for (i in seq_len(n_samples)) {
+    X_raw[i, ] <- gauss(wavenumbers, 5150, 120) * 1.4 * (y_moisture[i] / 52.49) +  # O-H 組合頻
+                  gauss(wavenumbers, 6900, 150) * 0.9 * (y_moisture[i] / 52.49) +  # O-H 一階泛頻
+                  gauss(wavenumbers, 5750, 100) * 0.5 +                            # C-H 泛頻（脂質）
+                  gauss(wavenumbers, 4700, 130) * 0.4 +                            # N-H/C-H 組合頻
+                  ((52.49 - y_moisture[i]) / 44) * 0.15 * (wavenumbers / 12000) +  # 散射基線
+                  rnorm(n_points, 0, 0.005)
+  }
+  message("未找到原始 Excel 檔，已載入教學示範模擬光譜。")
+}
+
+dim(X_raw)
+range(y_moisture)
+```
+
+# 光譜前處理：SNV + Savitzky-Golay 一階微分
+
+SNV 對單條光譜標準化，校正顆粒粒徑與光程差異造成的散射；Savitzky-Golay（窗口 21、二次多項式、一階微分）則在平滑雜訊的同時去除緩慢變化基線並解析重疊峰。
+
+```{r preprocessing}
+X_snv <- standardNormalVariate(X = X_raw)
+X_sg1 <- savitzkyGolay(X = X_snv, m = 1, p = 2, w = 21)
+
+# savitzkyGolay 會裁去邊界欄位，需對應修剪波數軸
+half <- 10
+wn_sg <- wavenumbers[-c(seq_len(half), (length(wavenumbers) - half + 1):length(wavenumbers))]
+
+par(mfrow = c(1, 2))
+matplot(wavenumbers, t(X_raw), type = "l", lty = 1,
+        col = hcl.colors(20, "YlOrBr", rev = TRUE),
+        xlab = "Wavenumber (cm-1)", ylab = "Absorbance", main = "Raw FT-NIR spectra")
+matplot(wn_sg, t(X_sg1), type = "l", lty = 1,
+        col = hcl.colors(20, "YlOrBr", rev = TRUE),
+        xlab = "Wavenumber (cm-1)", ylab = "1st derivative", main = "SNV + SG 1st derivative")
+```
+
+# PLS 模型與留一交叉驗證（mdatools）
+
+```{r mdatools-pls, message=FALSE, warning=FALSE}
+pls_model <- pls(
+  x = X_sg1,
+  y = y_moisture,
+  ncomp = 6,
+  cv = list("loo"),
+  scale = FALSE,   # SNV 已標準化
+  info = "Coffee Moisture FT-NIR Calibration"
+)
+summary(pls_model)
+
+par(mfrow = c(2, 2))
+plotRMSE(pls_model)                              # (a) RMSECV 誤差曲線
+plotPredictions(pls_model, ncomp = 3)            # (b) 實測 vs 預測
+plotVIPScores(pls_model, ncomp = 3, type = "l")  # (c) VIP 分數
+
+# 匯出 VIP > 1.0 的重要特徵波數（不同 mdatools 版本函式名稱可能不同）
+vip_vals <- tryCatch(vipscores(pls_model, ncomp = 3), error = function(e) NULL)
+if (!is.null(vip_vals)) {
+  important_wn <- wn_sg[which(vip_vals > 1.0)]
+  cat("VIP > 1.0 的重要波數區間數量:", length(important_wn), "\n")
+} else {
+  message("此 mdatools 版本無 vipscores()，請以 plotVIPScores() 視覺判讀。")
+}
+```
+
+# 經典 pls 套件（SIMPLS 演算法）
+
+```{r classic-pls, message=FALSE, warning=FALSE}
+library(pls)
+
+coffee_data <- data.frame(moisture = y_moisture, spectra = I(X_sg1))
+pls_fit <- plsr(moisture ~ spectra, ncomp = 5, data = coffee_data,
+                validation = "LOO", method = "simpls")
+
+optimal_ncomp <- selectNcomp(pls_fit, method = "onesigma", plot = TRUE)
+R2_val <- R2(pls_fit, estimate = "all")
+RMSEP_val <- RMSEP(pls_fit, estimate = "all")
+print(R2_val)
+print(RMSEP_val)
+plot(pls_fit, ncomp = optimal_ncomp, line = TRUE)
+```
+
+# 效能指標計算與判讀
+
+- **RMSEC**：校正集誤差（擬合能力）
+- **RMSECV**：交叉驗證誤差（泛化能力，選模依據）
+- **RPD = SD(y)/RMSECV**：> 3.0 模型極優；2.0–3.0 可供初篩；< 1.5 不建議使用
+
+```{r metrics}
+y_cv   <- as.numeric(pls_fit$validation$pred[, 1, optimal_ncomp])
+rmsecv <- sqrt(mean((y_moisture - y_cv)^2))
+rpd    <- sd(y_moisture) / rmsecv
+cat(sprintf("RMSECV = %.3f %% w.b. | RPD = %.2f\n", rmsecv, rpd))
+```
+
+# 課後練習
+
+1. 將 `ncomp` 改為 1–8 逐項比較 RMSECV，觀察過擬合現象並說明原因。
+2. 把前處理改為「僅 SNV、不加 SG 微分」重新建模，比較 RMSECV 與 VIP 圖的變化。
+3. 依 VIP > 1.0 篩選重要波數後，僅用這些波數重建 PLS 模型，討論特徵篩選的優缺點。
+
+完成練習後，請回到教學網第 10 章「互動測驗與學習成效評估」完成 10 題選擇題，檢核學習成效！
